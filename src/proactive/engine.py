@@ -314,3 +314,12 @@ class ProactiveEngine:
             self.reply_task = asyncio.create_task(
                 self._delayed_reply(bot, chat_id, 2.0, "lagi pegang HP")
             )
+
+    def reset_runtime_state(self):
+        """Bersihkan antrean batch dan timer yang sedang berjalan di RAM."""
+        if self.reply_task and not self.reply_task.done():
+            self.reply_task.cancel()
+        self.pending_messages.clear()
+        self.pending_since = None
+        self.last_user_message_id = None
+        self.last_bot_reply_at = None

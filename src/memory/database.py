@@ -251,3 +251,16 @@ class MemoryDB:
             parts.append(f"Ingatan obrolan lama yang relevan dengan topik sekarang:\n{ep_str}")
 
         return "\n\n".join(parts)
+
+    def reset_all(self):
+        """Hapus seluruh ingatan, diary, RAG, state harian, dan future triggers."""
+        with self._connect() as conn:
+            conn.executescript("""
+                DELETE FROM messages;
+                DELETE FROM core_memory;
+                DELETE FROM daily_summaries;
+                DELETE FROM episodic_memories;
+                DELETE FROM daily_state;
+                DELETE FROM future_triggers;
+            """)
+            conn.execute("VACUUM;")

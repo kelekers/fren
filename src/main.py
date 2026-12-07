@@ -3,7 +3,7 @@ from datetime import timezone, timedelta
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.interval import IntervalTrigger
-from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, filters
+from telegram.ext import ApplicationBuilder, CallbackQueryHandler, CommandHandler, MessageHandler, filters
 
 from src import config
 from src.bot.handlers import (
@@ -16,6 +16,8 @@ from src.bot.handlers import (
     recall_command,
     mode_command,
     test_proactive_command,
+    reset_command,
+    reset_callback,
     handle_message,
     llm_router,
     memory_db,
@@ -77,6 +79,8 @@ def main():
     app.add_handler(CommandHandler("recall", recall_command))
     app.add_handler(CommandHandler("mode", mode_command))
     app.add_handler(CommandHandler("test_proactive", test_proactive_command))
+    app.add_handler(CommandHandler("reset", reset_command))
+    app.add_handler(CallbackQueryHandler(reset_callback, pattern="^reset_"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
 
     logger.info("Fren bot sedang berjalan...")

@@ -1,5 +1,5 @@
 ﻿import logging
-from telegram import Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatAction
 from telegram.ext import ContextTypes
 
@@ -147,6 +147,46 @@ async def test_proactive_command(update: Update, context: ContextTypes.DEFAULT_T
         return
 
     await proactive_engine.trigger_proactive(context.bot, update.effective_chat.id, force=True)
+
+
+async def reset_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Tampilkan konfirmasi sebelum menghapus seluruh ingatan bot."""
+    if not is_authorized(update):
+        return
+
+    keyboard = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("Ya, Reset Semua", callback_data="reset_confirm"),
+            InlineKeyboardButton("Batal", callback_data="reset_cancel"),
+        ]
+    ])
+    await update.message.reply_text(
+        "⚠️ <b>Konfirmasi Reset Ingatan</b>\n\n"
+        "Ini akan menghapus <b>semua</b> riwayat chat, Core Memory, Diary, Episodic RAG, Mood harian, dan Future Triggers secara permanen.\n\n"
+        "Yakin mau mulai dari awal seakan orang baru?",
+        parse_mode="HTML",
+        reply_markup=keyboard,
+    )
+
+
+async def reset_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+
+    if not is_authorized(update):
+        return
+
+    if query.data == "reset_confirm":
+        proactive_engine.reset_runtime_state()
+        memory_db.reset_all()
+        logger.info("Seluruh memori bot telah di-reset oleh user.")
+        await query.edit_message_text(
+            "✅ <b>Ingatan berhasil di-reset sepenuhnya.</b>\n"
+            "Sekarang Fren tidak mengingat apa pun sebelumnya—silakan mulai chat dari awal.",
+            parse_mode="HTML",
+        )
+    else:
+        await query.edit_message_text("Reset dibatalkan. Semua ingatan tetap aman.")
 
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
