@@ -7,10 +7,10 @@ from telegram import Bot, ReactionTypeEmoji
 from telegram.constants import ChatAction
 
 from src.llm.router import LLMRouter
+from src.llm.style_rag import StyleRAG
 from src.memory.database import MemoryDB
 from src.memory.rag import EpisodicRAG
 from src.proactive.humanizer import (
-    inject_typo_and_correction,
     is_closing_message,
     pick_reaction_emoji,
 )
@@ -57,6 +57,7 @@ class ProactiveEngine:
         self.llm_router = llm_router
         self.db = db
         self.rag = rag
+        self.style_rag = StyleRAG(rag)
 
         self.realistic_delay: bool = True
         self.pending_messages: list[str] = []
@@ -121,7 +122,6 @@ class ProactiveEngine:
     async def send_human_bubbles(self, bot: Bot, chat_id: int, text: str, battery: int = 60):
         max_bubbles = 2 if battery < 40 else (4 if battery > 75 else 3)
         bubbles = split_into_bubbles(text, max_bubbles=max_bubbles)
-        bubbles = inject_typo_and_correction(bubbles, chance=0.12)
 
         for i, bubble in enumerate(bubbles):
             await bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
@@ -148,6 +148,22 @@ class ProactiveEngine:
             self._delayed_reply(bot, chat_id, delay_sec, activity_reason)
         )
 
+    def reschedule_fast_if_pending(self, bot: Bot, chat_id: int):
+        if not self.realistic_delay and self.pending_messages and self.reply_task and not self.reply_task.done():
+            self.reply_task.cancel()
+            logger.info("Timer lama dibatalkan karena pindah ke mode CEPAT, menjadwalkan ulang 2 detik...")
+            self.reply_task = asyncio.create_task(
+                self._delayed_reply(bot, chat_id, 2.0, "lagi pegang HP")
+            )
+
+    def reset_runtime_state(self):
+        if self.reply_task and not self.reply_task.done():
+            self.reply_task.cancel()
+        self.pending_messages.clear()
+        self.pending_since = None
+        self.last_user_message_id = None
+        self.last_bot_reply_at = None
+
     async def _delayed_reply(self, bot: Bot, chat_id: int, delay_sec: float, activity_reason: str):
         try:
             await asyncio.sleep(delay_sec)
@@ -161,30 +177,33 @@ class ProactiveEngine:
             self.pending_messages.clear()
             self.pending_since = None
 
-            # Cek peluang reaksi emoji
             reaction = pick_reaction_emoji(combined_user_text)
             if reaction:
-                # Jika pesan penutup singkat -> 35% peluang cukup react saja tanpa balas teks
                 if is_closing_message(combined_user_text) and random.random() < 0.35:
                     await self._react_to_message(bot, chat_id, target_msg_id, reaction)
                     self.db.add_message("user", combined_user_text)
                     self.last_bot_reply_at = datetime.now(WIB)
                     return
-                # Selain itu -> 25% peluang kasih react sambil tetap balas teks
                 if random.random() < 0.25:
                     await self._react_to_message(bot, chat_id, target_msg_id, reaction)
 
             recent_history = self.db.get_recent_messages(limit=30)
-            retrieved_episodes = await self.rag.retrieve_relevant(combined_user_text, top_k=3)
-            memory_context = self.db.build_memory_context(retrieved_episodes=retrieved_episodes)
 
+            # Jalankan Episodic RAG & Style-RAG secara paralel
+            retrieved_episodes, style_block = await asyncio.gather(
+                self.rag.retrieve_relevant(combined_user_text, top_k=3),
+                self.style_rag.retrieve_examples(combined_user_text, top_k=3),
+            )
+
+            memory_context = self.db.build_memory_context(retrieved_episodes=retrieved_episodes)
             now_str = datetime.now(WIB).strftime("%A, %H:%M WIB")
             state_note, battery = self._build_state_note()
             time_note = f"Waktu sekarang: {now_str}. Aktivitas barusan: {activity_reason}."
             if waited_minutes >= 5:
                 time_note += f" Kamu baru sempat balas setelah {waited_minutes} menit (boleh sesekali sebut santai kalau baru buka HP, tidak wajib tiap kali)."
 
-            full_context = f"{memory_context}\n\n{state_note}\n\n{time_note}".strip()
+            parts = [p for p in [memory_context, state_note, time_note, style_block] if p]
+            full_context = "\n\n".join(parts)
 
             reply_text, provider_used = await self.llm_router.generate_reply(
                 user_message=combined_user_text,
@@ -305,21 +324,3 @@ class ProactiveEngine:
         await self.send_human_bubbles(bot, chat_id, reply_text, battery=battery)
         self.last_bot_reply_at = datetime.now(WIB)
         self.db.add_message("assistant", reply_text)
-
-    def reschedule_fast_if_pending(self, bot: Bot, chat_id: int):
-        """Jika sedang ada antrean timer lama dan user ganti ke mode CEPAT, langsung percepat."""
-        if not self.realistic_delay and self.pending_messages and self.reply_task and not self.reply_task.done():
-            self.reply_task.cancel()
-            logger.info("Timer lama dibatalkan karena pindah ke mode CEPAT, menjadwalkan ulang 2 detik...")
-            self.reply_task = asyncio.create_task(
-                self._delayed_reply(bot, chat_id, 2.0, "lagi pegang HP")
-            )
-
-    def reset_runtime_state(self):
-        """Bersihkan antrean batch dan timer yang sedang berjalan di RAM."""
-        if self.reply_task and not self.reply_task.done():
-            self.reply_task.cancel()
-        self.pending_messages.clear()
-        self.pending_since = None
-        self.last_user_message_id = None
-        self.last_bot_reply_at = None
