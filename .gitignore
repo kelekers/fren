@@ -1,0 +1,17 @@
+﻿# Environment & Secrets
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+venv/
+.venv/
+
+# Database & Local Data (kecuali .gitkeep)
+data/*
+!data/.gitkeep
+
+# OS & Editor
+.DS_Store
+.vscode/
+.idea/
