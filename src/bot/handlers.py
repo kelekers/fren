@@ -137,6 +137,7 @@ async def mode_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     proactive_engine.realistic_delay = not proactive_engine.realistic_delay
+    proactive_engine.reschedule_fast_if_pending(context.bot, update.effective_chat.id)
     status = "REALISTIS (jeda dinamis sesuai kesibukan)" if proactive_engine.realistic_delay else "CEPAT (2-4 detik, cocok untuk tes)"
     await update.message.reply_text(f"Mode balasan diubah ke: <b>{status}</b>", parse_mode="HTML")
 
@@ -159,4 +160,5 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         bot=context.bot,
         chat_id=update.effective_chat.id,
         user_text=update.message.text,
+        message_id=update.message.message_id,
     )

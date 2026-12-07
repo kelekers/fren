@@ -3,12 +3,17 @@ import logging
 import random
 import re
 from datetime import datetime, timezone, timedelta
-from telegram import Bot
+from telegram import Bot, ReactionTypeEmoji
 from telegram.constants import ChatAction
 
 from src.llm.router import LLMRouter
 from src.memory.database import MemoryDB
 from src.memory.rag import EpisodicRAG
+from src.proactive.humanizer import (
+    inject_typo_and_correction,
+    is_closing_message,
+    pick_reaction_emoji,
+)
 from src.proactive.state import get_or_create_daily_state, extract_future_trigger
 
 logger = logging.getLogger(__name__)
@@ -33,16 +38,16 @@ TOPIC_SEEDS = [
 ]
 
 
-def split_into_bubbles(text: str) -> list[str]:
+def split_into_bubbles(text: str, max_bubbles: int = 3) -> list[str]:
     lines = [line.strip() for line in text.split("\n") if line.strip()]
     if len(lines) >= 2:
-        return lines[:3]
+        return lines[:max_bubbles]
 
     if len(text) > 90:
         sentences = re.split(r"(?<=[.!?])\s+", text.strip())
         if len(sentences) >= 2:
             mid = len(sentences) // 2
-            return [" ".join(sentences[:mid]), " ".join(sentences[mid:])]
+            return [" ".join(sentences[:mid]), " ".join(sentences[mid:])][:max_bubbles]
 
     return [text.strip()]
 
@@ -55,11 +60,12 @@ class ProactiveEngine:
 
         self.realistic_delay: bool = True
         self.pending_messages: list[str] = []
+        self.last_user_message_id: int | None = None
         self.pending_since: datetime | None = None
         self.reply_task: asyncio.Task | None = None
         self.last_bot_reply_at: datetime | None = None
 
-    def _build_state_note(self) -> str:
+    def _build_state_note(self) -> tuple[str, int]:
         state = get_or_create_daily_state(self.db)
         battery = state["social_battery"]
         if battery < 40:
@@ -69,12 +75,13 @@ class ProactiveEngine:
         else:
             energy_hint = "Social battery kamu normal, santai aja."
 
-        return (
+        note = (
             f"Kondisi internal kamu hari ini:\n"
             f"- Mood: {state['mood']}\n"
             f"- Social Battery: {battery}% ({energy_hint})\n"
             f"- Agenda harianmu: {state['daily_agenda']}"
         )
+        return note, battery
 
     def _calculate_delay_seconds(self) -> tuple[float, str]:
         if not self.realistic_delay:
@@ -98,18 +105,36 @@ class ProactiveEngine:
         else:
             return random.uniform(1200.0, 3600.0), f"tadi agak sibuk, {random.choice(ACTIVITIES)}"
 
-    async def send_human_bubbles(self, bot: Bot, chat_id: int, text: str):
-        bubbles = split_into_bubbles(text)
+    async def _react_to_message(self, bot: Bot, chat_id: int, message_id: int | None, emoji: str):
+        if not message_id:
+            return
+        try:
+            await bot.set_message_reaction(
+                chat_id=chat_id,
+                message_id=message_id,
+                reaction=[ReactionTypeEmoji(emoji)],
+            )
+            logger.info(f"Reaksi {emoji} dikirim ke pesan #{message_id}")
+        except Exception as e:
+            logger.warning(f"Gagal mengirim reaksi emoji: {e}")
+
+    async def send_human_bubbles(self, bot: Bot, chat_id: int, text: str, battery: int = 60):
+        max_bubbles = 2 if battery < 40 else (4 if battery > 75 else 3)
+        bubbles = split_into_bubbles(text, max_bubbles=max_bubbles)
+        bubbles = inject_typo_and_correction(bubbles, chance=0.12)
+
         for i, bubble in enumerate(bubbles):
             await bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
-            typing_sec = min(4.0, max(1.5, len(bubble) * 0.04))
+            typing_sec = min(3.8, max(1.2, len(bubble) * 0.04))
             await asyncio.sleep(typing_sec)
             await bot.send_message(chat_id=chat_id, text=bubble)
             if i < len(bubbles) - 1:
-                await asyncio.sleep(random.uniform(0.5, 1.2))
+                await asyncio.sleep(random.uniform(0.4, 1.1))
 
-    async def queue_user_message(self, bot: Bot, chat_id: int, user_text: str):
+    async def queue_user_message(self, bot: Bot, chat_id: int, user_text: str, message_id: int | None = None):
         self.pending_messages.append(user_text)
+        if message_id:
+            self.last_user_message_id = message_id
         if not self.pending_since:
             self.pending_since = datetime.now(WIB)
 
@@ -130,17 +155,31 @@ class ProactiveEngine:
             if not self.pending_messages:
                 return
             combined_user_text = "\n".join(self.pending_messages)
+            target_msg_id = self.last_user_message_id
             waited_minutes = int((datetime.now(WIB) - self.pending_since).total_seconds() // 60) if self.pending_since else 0
 
             self.pending_messages.clear()
             self.pending_since = None
+
+            # Cek peluang reaksi emoji
+            reaction = pick_reaction_emoji(combined_user_text)
+            if reaction:
+                # Jika pesan penutup singkat -> 35% peluang cukup react saja tanpa balas teks
+                if is_closing_message(combined_user_text) and random.random() < 0.35:
+                    await self._react_to_message(bot, chat_id, target_msg_id, reaction)
+                    self.db.add_message("user", combined_user_text)
+                    self.last_bot_reply_at = datetime.now(WIB)
+                    return
+                # Selain itu -> 25% peluang kasih react sambil tetap balas teks
+                if random.random() < 0.25:
+                    await self._react_to_message(bot, chat_id, target_msg_id, reaction)
 
             recent_history = self.db.get_recent_messages(limit=30)
             retrieved_episodes = await self.rag.retrieve_relevant(combined_user_text, top_k=3)
             memory_context = self.db.build_memory_context(retrieved_episodes=retrieved_episodes)
 
             now_str = datetime.now(WIB).strftime("%A, %H:%M WIB")
-            state_note = self._build_state_note()
+            state_note, battery = self._build_state_note()
             time_note = f"Waktu sekarang: {now_str}. Aktivitas barusan: {activity_reason}."
             if waited_minutes >= 5:
                 time_note += f" Kamu baru sempat balas setelah {waited_minutes} menit (boleh sesekali sebut santai kalau baru buka HP, tidak wajib tiap kali)."
@@ -154,13 +193,12 @@ class ProactiveEngine:
             )
             logger.info(f"Replied via {provider_used} (RAG hits: {len(retrieved_episodes)}, delay: {delay_sec:.0f}s)")
 
-            await self.send_human_bubbles(bot, chat_id, reply_text)
+            await self.send_human_bubbles(bot, chat_id, reply_text, battery=battery)
             self.last_bot_reply_at = datetime.now(WIB)
 
             self.db.add_message("user", combined_user_text)
             self.db.add_message("assistant", reply_text)
 
-            # Background tasks: simpan RAG & deteksi agenda masa depan
             asyncio.create_task(self.rag.store_exchange(combined_user_text, reply_text))
             asyncio.create_task(extract_future_trigger(self.llm_router, self.db, combined_user_text))
 
@@ -168,7 +206,6 @@ class ProactiveEngine:
             logger.error(f"Error saat memproses delayed reply: {e}")
 
     async def check_future_triggers(self, bot: Bot, chat_id: int):
-        """Mengecek apakah ada agenda user yang sudah waktunya ditanyakan kelanjutannya."""
         if chat_id == 0 or self.pending_messages:
             return
 
@@ -182,7 +219,8 @@ class ProactiveEngine:
             event_desc = item["event_desc"]
 
             recent_history = self.db.get_recent_messages(limit=15)
-            memory_context = f"{self.db.build_memory_context()}\n\n{self._build_state_note()}".strip()
+            state_note, battery = self._build_state_note()
+            memory_context = f"{self.db.build_memory_context()}\n\n{state_note}".strip()
 
             hidden_prompt = (
                 f"[INSTRUKSI INTERNAL - JANGAN DIBALAS SEBAGAI AI]\n"
@@ -201,10 +239,10 @@ class ProactiveEngine:
                 continue
 
             logger.info(f"Future trigger '{event_desc}' terkirim via {provider_used}")
-            await self.send_human_bubbles(bot, chat_id, reply_text)
+            await self.send_human_bubbles(bot, chat_id, reply_text, battery=battery)
             self.last_bot_reply_at = datetime.now(WIB)
             self.db.add_message("assistant", reply_text)
-            break  # Kirim 1 follow-up saja per siklus agar tidak spam
+            break
 
     async def trigger_proactive(self, bot: Bot, chat_id: int, force: bool = False):
         if chat_id == 0 or self.pending_messages:
@@ -240,7 +278,8 @@ class ProactiveEngine:
                 return
 
         recent_history = self.db.get_recent_messages(limit=15)
-        memory_context = f"{self.db.build_memory_context()}\n\n{self._build_state_note()}".strip()
+        state_note, battery = self._build_state_note()
+        memory_context = f"{self.db.build_memory_context()}\n\n{state_note}".strip()
         now_str = now.strftime("%A, %H:%M WIB")
         activity = random.choice(ACTIVITIES)
         topic = random.choice(TOPIC_SEEDS)
@@ -263,6 +302,15 @@ class ProactiveEngine:
             return
 
         logger.info(f"Proactive message terkirim via {provider_used}")
-        await self.send_human_bubbles(bot, chat_id, reply_text)
+        await self.send_human_bubbles(bot, chat_id, reply_text, battery=battery)
         self.last_bot_reply_at = datetime.now(WIB)
         self.db.add_message("assistant", reply_text)
+
+    def reschedule_fast_if_pending(self, bot: Bot, chat_id: int):
+        """Jika sedang ada antrean timer lama dan user ganti ke mode CEPAT, langsung percepat."""
+        if not self.realistic_delay and self.pending_messages and self.reply_task and not self.reply_task.done():
+            self.reply_task.cancel()
+            logger.info("Timer lama dibatalkan karena pindah ke mode CEPAT, menjadwalkan ulang 2 detik...")
+            self.reply_task = asyncio.create_task(
+                self._delayed_reply(bot, chat_id, 2.0, "lagi pegang HP")
+            )
