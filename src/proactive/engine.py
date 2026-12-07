@@ -9,6 +9,7 @@ from telegram.constants import ChatAction
 from src.llm.router import LLMRouter
 from src.memory.database import MemoryDB
 from src.memory.rag import EpisodicRAG
+from src.proactive.state import get_or_create_daily_state, extract_future_trigger
 
 logger = logging.getLogger(__name__)
 WIB = timezone(timedelta(hours=7))
@@ -16,30 +17,27 @@ WIB = timezone(timedelta(hours=7))
 ACTIVITIES = [
     "lagi santai rebahan sambil scroll HP",
     "baru selesai makan",
-    "lagi ngerjain sesuatu di laptop",
+    "lagi ngerjain tugas di laptop",
     "lagi dengerin musik",
     "baru habis mandi",
-    "lagi bengong liat cuaca di luar",
+    "lagi bengong liat cuaca Bandung di luar",
     "lagi ngemil",
 ]
 
 TOPIC_SEEDS = [
-    "tanya lagi ngapain sekarang dengan santai",
+    "cerita singkat soal kegiatanmu hari ini sesuai agenda harianmu",
     "bahas makanan atau minuman yang lagi kepikiran",
     "lempar pertanyaan random ringan tentang keseharian",
-    "cerita singkat hal receh yang baru aja kepikiran",
+    "sambat dikit hal receh yang baru aja kepikiran",
     "tanya kabar atau gimana harinya sejauh ini",
 ]
 
 
 def split_into_bubbles(text: str) -> list[str]:
-    """Memecah balasan menjadi 1-3 bubble pendek agar terasa seperti chat asli."""
-    # Pecah berdasarkan baris baru dulu
     lines = [line.strip() for line in text.split("\n") if line.strip()]
     if len(lines) >= 2:
         return lines[:3]
 
-    # Jika 1 paragraf panjang (> 90 karakter), pecah berdasarkan akhir kalimat
     if len(text) > 90:
         sentences = re.split(r"(?<=[.!?])\s+", text.strip())
         if len(sentences) >= 2:
@@ -55,43 +53,55 @@ class ProactiveEngine:
         self.db = db
         self.rag = rag
 
-        self.realistic_delay: bool = True  # Bisa di-toggle lewat /mode
+        self.realistic_delay: bool = True
         self.pending_messages: list[str] = []
         self.pending_since: datetime | None = None
         self.reply_task: asyncio.Task | None = None
         self.last_bot_reply_at: datetime | None = None
 
+    def _build_state_note(self) -> str:
+        state = get_or_create_daily_state(self.db)
+        battery = state["social_battery"]
+        if battery < 40:
+            energy_hint = "Social battery kamu lagi rendah, jadi balas lebih singkat, agak mager, tidak usah terlalu banyak basa-basi."
+        elif battery > 75:
+            energy_hint = "Social battery kamu lagi tinggi, kamu lagi lumayan semangat dan ekspresif."
+        else:
+            energy_hint = "Social battery kamu normal, santai aja."
+
+        return (
+            f"Kondisi internal kamu hari ini:\n"
+            f"- Mood: {state['mood']}\n"
+            f"- Social Battery: {battery}% ({energy_hint})\n"
+            f"- Agenda harianmu: {state['daily_agenda']}"
+        )
+
     def _calculate_delay_seconds(self) -> tuple[float, str]:
-        """Menghitung jeda balasan dinamis beserta alasan aktivitasnya."""
         if not self.realistic_delay:
             return random.uniform(2.0, 4.0), "lagi pegang HP"
 
         now = datetime.now(WIB)
 
-        # Jika baru saja balas < 3 menit lalu -> mode ngobrol intens (cepat)
         if self.last_bot_reply_at and (now - self.last_bot_reply_at).total_seconds() < 180:
             return random.uniform(4.0, 15.0), "lagi fokus chat sama kamu"
 
-        # Jam tidur (00:00 - 06:30 WIB)
         if now.hour < 6 or (now.hour == 6 and now.minute < 30):
             if random.random() < 0.7:
                 return random.uniform(1800, 7200), "tadi sempat ketiduran"
             return random.uniform(20, 90), "belum tidur, masih melek"
 
-        # Jam normal: distribusi probabilistik
         roll = random.random()
         if roll < 0.55:
             return random.uniform(10.0, 45.0), "lagi pegang HP"
         elif roll < 0.85:
-            return random.uniform(180.0, 900.0), random.choice(ACTIVITIES)  # 3 - 15 menit
+            return random.uniform(180.0, 900.0), random.choice(ACTIVITIES)
         else:
-            return random.uniform(1200.0, 3600.0), f"tadi agak sibuk, {random.choice(ACTIVITIES)}"  # 20 - 60 menit
+            return random.uniform(1200.0, 3600.0), f"tadi agak sibuk, {random.choice(ACTIVITIES)}"
 
     async def send_human_bubbles(self, bot: Bot, chat_id: int, text: str):
         bubbles = split_into_bubbles(text)
         for i, bubble in enumerate(bubbles):
             await bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
-            # Simulasi durasi mengetik berdasarkan panjang teks (1.5 - 4 detik)
             typing_sec = min(4.0, max(1.5, len(bubble) * 0.04))
             await asyncio.sleep(typing_sec)
             await bot.send_message(chat_id=chat_id, text=bubble)
@@ -99,12 +109,10 @@ class ProactiveEngine:
                 await asyncio.sleep(random.uniform(0.5, 1.2))
 
     async def queue_user_message(self, bot: Bot, chat_id: int, user_text: str):
-        """Menampung pesan user (batching) dan menjadwalkan balasan."""
         self.pending_messages.append(user_text)
         if not self.pending_since:
             self.pending_since = datetime.now(WIB)
 
-        # Jika sudah ada timer balasan berjalan, biarkan pesan menumpuk di batch
         if self.reply_task and not self.reply_task.done():
             logger.info(f"Pesan ditambahkan ke batch (total pending: {len(self.pending_messages)}).")
             return
@@ -119,7 +127,6 @@ class ProactiveEngine:
         try:
             await asyncio.sleep(delay_sec)
 
-            # Ambil semua pesan yang menumpuk selama jeda
             if not self.pending_messages:
                 return
             combined_user_text = "\n".join(self.pending_messages)
@@ -128,17 +135,17 @@ class ProactiveEngine:
             self.pending_messages.clear()
             self.pending_since = None
 
-            # Siapkan konteks memori + kesadaran waktu
             recent_history = self.db.get_recent_messages(limit=30)
             retrieved_episodes = await self.rag.retrieve_relevant(combined_user_text, top_k=3)
             memory_context = self.db.build_memory_context(retrieved_episodes=retrieved_episodes)
 
-            now_str = datetime.now(WIB).strftime("%H:%M WIB")
-            time_note = f"Waktu sekarang: {now_str}. Kondisi kamu: {activity_reason}."
+            now_str = datetime.now(WIB).strftime("%A, %H:%M WIB")
+            state_note = self._build_state_note()
+            time_note = f"Waktu sekarang: {now_str}. Aktivitas barusan: {activity_reason}."
             if waited_minutes >= 5:
-                time_note += f" Kamu baru sempat balas setelah {waited_minutes} menit (boleh sesekali sebut santai kalau baru sempat pegang HP, tidak wajib tiap kali)."
+                time_note += f" Kamu baru sempat balas setelah {waited_minutes} menit (boleh sesekali sebut santai kalau baru buka HP, tidak wajib tiap kali)."
 
-            full_context = f"{memory_context}\n\n{time_note}".strip()
+            full_context = f"{memory_context}\n\n{state_note}\n\n{time_note}".strip()
 
             reply_text, provider_used = await self.llm_router.generate_reply(
                 user_message=combined_user_text,
@@ -150,27 +157,62 @@ class ProactiveEngine:
             await self.send_human_bubbles(bot, chat_id, reply_text)
             self.last_bot_reply_at = datetime.now(WIB)
 
-            # Simpan ke SQLite & RAG di background
             self.db.add_message("user", combined_user_text)
             self.db.add_message("assistant", reply_text)
+
+            # Background tasks: simpan RAG & deteksi agenda masa depan
             asyncio.create_task(self.rag.store_exchange(combined_user_text, reply_text))
+            asyncio.create_task(extract_future_trigger(self.llm_router, self.db, combined_user_text))
 
         except Exception as e:
             logger.error(f"Error saat memproses delayed reply: {e}")
 
-    async def trigger_proactive(self, bot: Bot, chat_id: int, force: bool = False):
-        """Dipanggil berkala oleh scheduler untuk memutuskan apakah Fren chat duluan."""
-        if chat_id == 0:
+    async def check_future_triggers(self, bot: Bot, chat_id: int):
+        """Mengecek apakah ada agenda user yang sudah waktunya ditanyakan kelanjutannya."""
+        if chat_id == 0 or self.pending_messages:
             return
 
-        # Jangan kirim proaktif jika ada pesan user yang sedang antre dibalas
-        if self.pending_messages:
+        now_iso = datetime.now(WIB).isoformat()
+        due_list = self.db.get_due_triggers(now_iso)
+        if not due_list:
+            return
+
+        for item in due_list:
+            self.db.mark_trigger_done(item["id"])
+            event_desc = item["event_desc"]
+
+            recent_history = self.db.get_recent_messages(limit=15)
+            memory_context = f"{self.db.build_memory_context()}\n\n{self._build_state_note()}".strip()
+
+            hidden_prompt = (
+                f"[INSTRUKSI INTERNAL - JANGAN DIBALAS SEBAGAI AI]\n"
+                f"Sebelumnya user sempat bilang ada agenda: '{event_desc}'. Sekarang kemungkinan kegiatannya sudah selesai.\n"
+                f"Kirim 1 pesan singkat dan santai untuk menanyakan gimana kelanjutan/hasilnya tadi.\n"
+                f"Tulis langsung pesan chat-nya dengan gaya khas kamu."
+            )
+
+            reply_text, provider_used = await self.llm_router.generate_reply(
+                user_message=hidden_prompt,
+                history=recent_history,
+                memory_context=memory_context,
+            )
+
+            if provider_used.startswith("None"):
+                continue
+
+            logger.info(f"Future trigger '{event_desc}' terkirim via {provider_used}")
+            await self.send_human_bubbles(bot, chat_id, reply_text)
+            self.last_bot_reply_at = datetime.now(WIB)
+            self.db.add_message("assistant", reply_text)
+            break  # Kirim 1 follow-up saja per siklus agar tidak spam
+
+    async def trigger_proactive(self, bot: Bot, chat_id: int, force: bool = False):
+        if chat_id == 0 or self.pending_messages:
             return
 
         now = datetime.now(WIB)
 
         if not force:
-            # Hanya aktif di jam 08:00 - 22:30 WIB
             if now.hour < 8 or (now.hour == 22 and now.minute > 30) or now.hour >= 23:
                 return
 
@@ -181,11 +223,9 @@ class ProactiveEngine:
             last_time = datetime.fromisoformat(last_msg["created_at"])
             silence_hours = (now - last_time).total_seconds() / 3600.0
 
-            # Jika pesan terakhir dari Fren sendiri, tahan minimal 10 jam agar tidak spam
             if last_msg["role"] == "assistant" and silence_hours < 10.0:
                 return
 
-            # Probabilitas berdasarkan lama sepi
             if silence_hours < 3.0:
                 return
             elif silence_hours < 8.0:
@@ -199,9 +239,8 @@ class ProactiveEngine:
                 logger.info(f"Heartbeat skip (sepi {silence_hours:.1f} jam, tidak kena probabilitas).")
                 return
 
-        # Generate pesan proaktif
         recent_history = self.db.get_recent_messages(limit=15)
-        memory_context = self.db.build_memory_context()
+        memory_context = f"{self.db.build_memory_context()}\n\n{self._build_state_note()}".strip()
         now_str = now.strftime("%A, %H:%M WIB")
         activity = random.choice(ACTIVITIES)
         topic = random.choice(TOPIC_SEEDS)
@@ -210,8 +249,7 @@ class ProactiveEngine:
             f"[INSTRUKSI INTERNAL - JANGAN DIBALAS SEBAGAI AI]\n"
             f"Sekarang {now_str}. Kamu {activity} dan tiba-tiba kepikiran user.\n"
             f"Kirim 1 pesan singkat untuk memulai obrolan duluan dengan user.\n"
-            f"Jika di chat terakhir user sempat menyebut rencana/aktivitas, tanyakan kelanjutannya. "
-            f"Jika tidak, gunakan ide topik ini: {topic}.\n"
+            f"Gunakan ide topik ini: {topic}.\n"
             f"Tulis langsung pesan chat-nya dengan gaya santai khas kamu."
         )
 

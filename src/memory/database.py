@@ -46,6 +46,22 @@ class MemoryDB:
                     embedding TEXT NOT NULL,
                     created_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS daily_state (
+                    date TEXT PRIMARY KEY,
+                    mood TEXT NOT NULL,
+                    social_battery INTEGER NOT NULL,
+                    daily_agenda TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS future_triggers (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    event_desc TEXT NOT NULL,
+                    trigger_at TEXT NOT NULL,
+                    triggered INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                );
             """)
 
     def add_message(self, role: str, content: str):
@@ -72,6 +88,15 @@ class MemoryDB:
             ).fetchall()
         return [{"role": r["role"], "content": r["content"], "created_at": r["created_at"]} for r in rows]
 
+    def get_last_message_info(self) -> dict | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT role, content, created_at FROM messages ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+        if not row:
+            return None
+        return {"role": row["role"], "content": row["content"], "created_at": row["created_at"]}
+
     def get_core_memory(self) -> dict[str, str]:
         with self._connect() as conn:
             rows = conn.execute("SELECT key, value FROM core_memory ORDER BY key ASC").fetchall()
@@ -88,6 +113,11 @@ class MemoryDB:
                 """,
                 (key.strip().lower(), value.strip(), now),
             )
+
+    def delete_core_memory(self, key: str) -> bool:
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM core_memory WHERE key = ?", (key.strip().lower(),))
+            return cur.rowcount > 0
 
     def save_daily_summary(self, date_str: str, summary: str):
         now = datetime.now(WIB).isoformat()
@@ -118,7 +148,6 @@ class MemoryDB:
             )
 
     def get_episodic_memories(self, skip_latest: int = 15) -> list[dict]:
-        """Ambil memori episodik lama (lewati yang terlalu baru agar tidak dobel dengan sliding window)."""
         with self._connect() as conn:
             rows = conn.execute(
                 "SELECT id, text, embedding, created_at FROM episodic_memories ORDER BY id DESC LIMIT -1 OFFSET ?",
@@ -133,6 +162,76 @@ class MemoryDB:
             }
             for r in rows
         ]
+
+    # --- Daily Internal State ---
+    def get_daily_state(self, date_str: str) -> dict | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT date, mood, social_battery, daily_agenda FROM daily_state WHERE date = ?",
+                (date_str,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def save_daily_state(self, date_str: str, mood: str, social_battery: int, daily_agenda: str):
+        now = datetime.now(WIB).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO daily_state (date, mood, social_battery, daily_agenda, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(date) DO UPDATE SET
+                    mood = excluded.mood,
+                    social_battery = excluded.social_battery,
+                    daily_agenda = excluded.daily_agenda
+                """,
+                (date_str, mood, social_battery, daily_agenda, now),
+            )
+
+    # --- Future Triggers ---
+    def add_future_trigger(self, event_desc: str, trigger_at_iso: str):
+        now = datetime.now(WIB).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO future_triggers (event_desc, trigger_at, triggered, created_at) VALUES (?, ?, 0, ?)",
+                (event_desc.strip(), trigger_at_iso, now),
+            )
+
+    def get_due_triggers(self, now_iso: str) -> list[dict]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, event_desc, trigger_at FROM future_triggers WHERE triggered = 0 AND trigger_at <= ? ORDER BY trigger_at ASC",
+                (now_iso,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def mark_trigger_done(self, trigger_id: int):
+        with self._connect() as conn:
+            conn.execute("UPDATE future_triggers SET triggered = 1 WHERE id = ?", (trigger_id,))
+
+    def get_pending_triggers(self) -> list[dict]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, event_desc, trigger_at FROM future_triggers WHERE triggered = 0 ORDER BY trigger_at ASC"
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_stats(self) -> dict:
+        with self._connect() as conn:
+            msg_count = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+            core_count = conn.execute("SELECT COUNT(*) FROM core_memory").fetchone()[0]
+            diary_count = conn.execute("SELECT COUNT(*) FROM daily_summaries").fetchone()[0]
+            rag_count = conn.execute("SELECT COUNT(*) FROM episodic_memories").fetchone()[0]
+            trigger_count = conn.execute("SELECT COUNT(*) FROM future_triggers WHERE triggered = 0").fetchone()[0]
+
+        size_kb = self.db_path.stat().st_size / 1024 if self.db_path.exists() else 0.0
+        return {
+            "messages": msg_count,
+            "core_memory": core_count,
+            "diaries": diary_count,
+            "episodic_rag": rag_count,
+            "pending_triggers": trigger_count,
+            "db_size_kb": round(size_kb, 1),
+        }
 
     def build_memory_context(self, retrieved_episodes: list[str] | None = None) -> str:
         parts = []
@@ -152,12 +251,3 @@ class MemoryDB:
             parts.append(f"Ingatan obrolan lama yang relevan dengan topik sekarang:\n{ep_str}")
 
         return "\n\n".join(parts)
-
-    def get_last_message_info(self) -> dict | None:
-        with self._connect() as conn:
-            row = conn.execute(
-                "SELECT role, content, created_at FROM messages ORDER BY id DESC LIMIT 1"
-            ).fetchone()
-        if not row:
-            return None
-        return {"role": row["role"], "content": row["content"], "created_at": row["created_at"]}

@@ -9,6 +9,7 @@ from src.memory.database import MemoryDB
 from src.memory.rag import EpisodicRAG
 from src.memory.summarizer import run_daily_summary
 from src.proactive.engine import ProactiveEngine
+from src.proactive.state import get_or_create_daily_state
 
 logger = logging.getLogger(__name__)
 llm_router = LLMRouter()
@@ -35,6 +36,33 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_authorized(update):
+        return
+
+    stats = memory_db.get_stats()
+    state = get_or_create_daily_state(memory_db)
+    pending_triggers = memory_db.get_pending_triggers()
+    mode_str = "REALISTIS" if proactive_engine.realistic_delay else "CEPAT (Tes)"
+
+    trigger_lines = ""
+    if pending_triggers:
+        items = [f"  - {t['event_desc']} ({t['trigger_at'][11:16]} WIB)" for t in pending_triggers[:5]]
+        trigger_lines = "\n" + "\n".join(items)
+
+    text = (
+        f"<b>Status Fren</b>\n\n"
+        f"• Mood Hari Ini: <code>{state['mood']}</code>\n"
+        f"• Social Battery: <code>{state['social_battery']}%</code>\n"
+        f"• Agenda Fren: <i>{state['daily_agenda']}</i>\n\n"
+        f"• Mode Delay: <code>{mode_str}</code>\n"
+        f"• Future Triggers: <code>{stats['pending_triggers']}</code>{trigger_lines}\n"
+        f"• Total Chat: <code>{stats['messages']}</code> | RAG: <code>{stats['episodic_rag']}</code>\n"
+        f"• Ukuran DB: <code>{stats['db_size_kb']} KB</code>"
+    )
+    await update.message.reply_text(text, parse_mode="HTML")
+
+
 async def memory_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_authorized(update):
         return
@@ -45,6 +73,36 @@ async def memory_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     await update.message.reply_text(f"<b>Isi Memori Fren:</b>\n\n{ctx}", parse_mode="HTML")
+
+
+async def remember_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_authorized(update):
+        return
+
+    if not context.args or len(context.args) < 2:
+        await update.message.reply_text("Format: <code>/remember kunci nilai fakta</code>", parse_mode="HTML")
+        return
+
+    key = context.args[0]
+    value = " ".join(context.args[1:])
+    memory_db.upsert_core_memory(key, value)
+    await update.message.reply_text(f"Tersimpan di Core Memory: <b>{key.lower()}</b> = {value}", parse_mode="HTML")
+
+
+async def forget_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_authorized(update):
+        return
+
+    if not context.args:
+        await update.message.reply_text("Format: <code>/forget kunci</code>", parse_mode="HTML")
+        return
+
+    key = context.args[0]
+    deleted = memory_db.delete_core_memory(key)
+    if deleted:
+        await update.message.reply_text(f"Fakta <b>{key.lower()}</b> sudah dihapus dari Core Memory.", parse_mode="HTML")
+    else:
+        await update.message.reply_text(f"Kunci <b>{key.lower()}</b> tidak ditemukan di Core Memory.", parse_mode="HTML")
 
 
 async def summary_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -75,7 +133,6 @@ async def recall_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def mode_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Toggle antara mode delay realistis (dinamis) dan mode cepat (untuk tes)."""
     if not is_authorized(update):
         return
 
@@ -85,7 +142,6 @@ async def mode_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def test_proactive_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Paksa Fren mengirim pesan proaktif sekarang juga untuk tes."""
     if not is_authorized(update):
         return
 
@@ -99,7 +155,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_authorized(update):
         return
 
-    # Masukkan ke antrean batching + delay dinamis
     await proactive_engine.queue_user_message(
         bot=context.bot,
         chat_id=update.effective_chat.id,

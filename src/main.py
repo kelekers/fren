@@ -8,7 +8,10 @@ from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, fil
 from src import config
 from src.bot.handlers import (
     start_command,
+    status_command,
     memory_command,
+    remember_command,
+    forget_command,
     summary_command,
     recall_command,
     mode_command,
@@ -31,7 +34,6 @@ WIB = timezone(timedelta(hours=7))
 async def post_init(application):
     scheduler = AsyncIOScheduler(timezone=WIB)
 
-    # 1. Rangkum diary otomatis tiap pukul 23:55 WIB
     scheduler.add_job(
         run_daily_summary,
         trigger=CronTrigger(hour=23, minute=55, timezone=WIB),
@@ -40,7 +42,6 @@ async def post_init(application):
         replace_existing=True,
     )
 
-    # 2. Heartbeat proaktif tiap 30 menit
     scheduler.add_job(
         proactive_engine.trigger_proactive,
         trigger=IntervalTrigger(minutes=30),
@@ -49,8 +50,16 @@ async def post_init(application):
         replace_existing=True,
     )
 
+    scheduler.add_job(
+        proactive_engine.check_future_triggers,
+        trigger=IntervalTrigger(minutes=15),
+        args=[application.bot, config.ALLOWED_CHAT_ID],
+        id="future_triggers_job",
+        replace_existing=True,
+    )
+
     scheduler.start()
-    logger.info("Scheduler aktif: daily summary (23:55 WIB) & proactive heartbeat (tiap 30 menit).")
+    logger.info("Scheduler aktif: daily summary (23:55), proactive (30m), & future triggers (15m).")
 
 
 def main():
@@ -60,7 +69,10 @@ def main():
     app = ApplicationBuilder().token(config.TELEGRAM_BOT_TOKEN).post_init(post_init).build()
 
     app.add_handler(CommandHandler("start", start_command))
+    app.add_handler(CommandHandler("status", status_command))
     app.add_handler(CommandHandler("memory", memory_command))
+    app.add_handler(CommandHandler("remember", remember_command))
+    app.add_handler(CommandHandler("forget", forget_command))
     app.add_handler(CommandHandler("summary", summary_command))
     app.add_handler(CommandHandler("recall", recall_command))
     app.add_handler(CommandHandler("mode", mode_command))
