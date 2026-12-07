@@ -1,5 +1,6 @@
 ﻿import asyncio
 import logging
+import re
 from google import genai
 from google.genai import types
 from openai import AsyncOpenAI
@@ -10,59 +11,130 @@ from src.llm.persona import SYSTEM_PROMPT
 logger = logging.getLogger(__name__)
 
 
+def clean_model_output(text: str) -> str:
+    """Bersihkan tag penalaran internal jika ada model open-weight yang membocorkannya."""
+    cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL)
+    cleaned = re.sub(r"<\|channel>thought.*?<channel\|>", "", cleaned, flags=re.DOTALL)
+    return cleaned.strip()
+
+
 class LLMRouter:
     def __init__(self):
-        self.primary_providers = []
-        self.last_resort_providers = []
+        self.groq_client = (
+            AsyncOpenAI(
+                base_url="https://api.groq.com/openai/v1",
+                api_key=config.GROQ_API_KEY,
+                timeout=10.0,
+                max_retries=0,
+            )
+            if config.GROQ_API_KEY and "your_" not in config.GROQ_API_KEY
+            else None
+        )
 
-        # 1. Groq (Utama - super cepat, langsung 429 jika kuota habis)
-        if config.GROQ_API_KEY and "your_" not in config.GROQ_API_KEY:
-            self.primary_providers.append({
-                "name": "Groq",
-                "client": AsyncOpenAI(
-                    base_url="https://api.groq.com/openai/v1",
-                    api_key=config.GROQ_API_KEY,
-                    timeout=8.0,
-                    max_retries=0,
-                ),
-                "model": config.GROQ_MODEL,
-                "timeout": 8.0,
-            })
+        self.nvidia_client = (
+            AsyncOpenAI(
+                base_url="https://integrate.api.nvidia.com/v1",
+                api_key=config.NVIDIA_NIM_API_KEY,
+                timeout=15.0,
+                max_retries=0,
+            )
+            if config.NVIDIA_NIM_API_KEY and "your_" not in config.NVIDIA_NIM_API_KEY
+            else None
+        )
 
-        # 2. NVIDIA NIM (Cadangan 1 - timeout 15s agar tahan antrean server)
-        if config.NVIDIA_NIM_API_KEY and "your_" not in config.NVIDIA_NIM_API_KEY:
-            self.primary_providers.append({
-                "name": "NVIDIA NIM",
-                "client": AsyncOpenAI(
-                    base_url="https://integrate.api.nvidia.com/v1",
-                    api_key=config.NVIDIA_NIM_API_KEY,
-                    timeout=15.0,
-                    max_retries=0,
-                ),
-                "model": config.NVIDIA_NIM_MODEL,
-                "timeout": 15.0,
-            })
-
-        # 3. Gemini (Cadangan 2)
         self.gemini_client = (
             genai.Client(api_key=config.GEMINI_API_KEY)
             if config.GEMINI_API_KEY and "your_" not in config.GEMINI_API_KEY
             else None
         )
 
-        # 4. OpenRouter (Cadangan terakhir)
-        if config.OPENROUTER_API_KEY and "your_" not in config.OPENROUTER_API_KEY:
-            self.last_resort_providers.append({
-                "name": "OpenRouter",
-                "client": AsyncOpenAI(
-                    base_url="https://openrouter.ai/api/v1",
-                    api_key=config.OPENROUTER_API_KEY,
-                    timeout=12.0,
-                    max_retries=0,
+        self.openrouter_client = (
+            AsyncOpenAI(
+                base_url="https://openrouter.ai/api/v1",
+                api_key=config.OPENROUTER_API_KEY,
+                timeout=12.0,
+                max_retries=0,
+            )
+            if config.OPENROUTER_API_KEY and "your_" not in config.OPENROUTER_API_KEY
+            else None
+        )
+
+    async def _try_openai(
+        self,
+        name: str,
+        client: AsyncOpenAI | None,
+        model_name: str,
+        messages: list[dict],
+        temperature: float,
+        max_tokens: int,
+        timeout: float,
+    ) -> tuple[str, str] | None:
+        if not client or not model_name:
+            return None
+        try:
+            kwargs = {
+                "model": model_name,
+                "messages": messages,
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+            }
+            if "gpt-oss" in model_name.lower():
+                kwargs["extra_body"] = {"reasoning_effort": "low"}
+
+            response = await asyncio.wait_for(
+                client.chat.completions.create(**kwargs),
+                timeout=timeout,
+            )
+            reply = response.choices[0].message.content
+            if reply:
+                cleaned = clean_model_output(reply)
+                if cleaned:
+                    return cleaned, f"{name} ({model_name})"
+        except asyncio.TimeoutError:
+            logger.warning(f"{name} ({model_name}) timeout (> {timeout}s), lanjut...")
+        except Exception as e:
+            logger.warning(f"{name} ({model_name}) gagal: {e}")
+        return None
+
+    async def _try_gemini(
+        self,
+        model_name: str,
+        system_prompt: str,
+        history: list[dict],
+        user_message: str,
+        temperature: float,
+        max_tokens: int,
+    ) -> tuple[str, str] | None:
+        if not self.gemini_client or not model_name:
+            return None
+        try:
+            contents = []
+            for msg in history:
+                role = "model" if msg["role"] == "assistant" else "user"
+                contents.append(types.Content(role=role, parts=[types.Part.from_text(text=msg["content"])]))
+            contents.append(types.Content(role="user", parts=[types.Part.from_text(text=user_message)]))
+
+            response = await asyncio.wait_for(
+                self.gemini_client.aio.models.generate_content(
+                    model=model_name,
+                    contents=contents,
+                    config=types.GenerateContentConfig(
+                        system_instruction=system_prompt,
+                        temperature=temperature,
+                        max_output_tokens=max_tokens,
+                    ),
                 ),
-                "model": config.OPENROUTER_MODEL,
-                "timeout": 12.0,
-            })
+                timeout=12.0,
+            )
+            if response.text:
+                cleaned = clean_model_output(response.text)
+                if cleaned:
+                    return cleaned, f"Google ({model_name})"
+        except asyncio.TimeoutError:
+            logger.warning(f"Google ({model_name}) timeout (> 12s), lanjut...")
+        except Exception as e:
+            logger.warning(f"Google ({model_name}) gagal: {e}")
+        return None
 
     async def generate_reply(
         self,
@@ -70,111 +142,84 @@ class LLMRouter:
         history: list[dict] | None = None,
         memory_context: str = "",
     ) -> tuple[str, str]:
+        """Jalur Chat Utama: NVIDIA NIM (Gemma 4 31B) -> Groq (GPT-OSS 120B) -> NIM Nemotron -> Google -> OpenRouter."""
         history = history or []
         full_system_prompt = SYSTEM_PROMPT
         if memory_context:
             full_system_prompt += f"\n\n---\n{memory_context}"
 
-        return await self._call_llms(
-            system_prompt=full_system_prompt,
-            history=history,
-            user_message=user_message,
-            temperature=0.85,
-            max_tokens=300,
+        messages = [{"role": "system", "content": full_system_prompt}]
+        messages.extend(history)
+        messages.append({"role": "user", "content": user_message})
+
+        # 1. NVIDIA NIM (Gemma 4 31B — Bahasa Indonesia paling luwes & tanpa batas RPD)
+        res = await self._try_openai(
+            "NVIDIA NIM", self.nvidia_client, config.NVIDIA_CHAT_MODEL, messages, 0.85, 1024, 15.0
         )
+        if res:
+            return res
+
+        # 2. Groq (GPT-OSS 120B — cadangan super cepat)
+        res = await self._try_openai(
+            "Groq", self.groq_client, config.GROQ_MODEL, messages, 0.85, 1024, 10.0
+        )
+        if res:
+            return res
+
+        # 3. NVIDIA NIM (Nemotron Lightning)
+        res = await self._try_openai(
+            "NVIDIA NIM", self.nvidia_client, config.NVIDIA_NIM_MODEL, messages, 0.85, 1024, 15.0
+        )
+        if res:
+            return res
+
+        # 4. Google AI Studio (Cadangan hemat kuota)
+        for g_model in [config.GOOGLE_GEMMA_MODEL, config.GEMINI_MODEL]:
+            res = await self._try_gemini(
+                g_model, full_system_prompt, history, user_message, 0.85, 1024
+            )
+            if res:
+                return res
+
+        # 5. OpenRouter (Cadangan terakhir)
+        for or_model in [config.OPENROUTER_MODEL, config.OPENROUTER_FALLBACK_MODEL]:
+            res = await self._try_openai(
+                "OpenRouter", self.openrouter_client, or_model, messages, 0.85, 1024, 12.0
+            )
+            if res:
+                return res
+
+        return "eh bentar ya, sinyal di sini lagi agak ngadat nih", "None (All Failed)"
 
     async def generate_raw(
         self,
         system_prompt: str,
         user_message: str,
         temperature: float = 0.2,
-        max_tokens: int = 500,
+        max_tokens: int = 1024,
     ) -> tuple[str, str]:
-        return await self._call_llms(
-            system_prompt=system_prompt,
-            history=[],
-            user_message=user_message,
-            temperature=temperature,
-            max_tokens=max_tokens,
+        """Jalur Background (Diary & Future Triggers): Groq 20B -> NVIDIA NIM -> OpenRouter."""
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_message},
+        ]
+
+        res = await self._try_openai(
+            "Groq-Fast", self.groq_client, config.GROQ_FAST_MODEL, messages, temperature, max_tokens, 8.0
         )
+        if res:
+            return res
 
-    async def _try_openai_provider(
-        self,
-        provider: dict,
-        messages: list[dict],
-        temperature: float,
-        max_tokens: int,
-    ) -> tuple[str, str] | None:
-        timeout = provider.get("timeout", 10.0)
-        try:
-            response = await asyncio.wait_for(
-                provider["client"].chat.completions.create(
-                    model=provider["model"],
-                    messages=messages,
-                    temperature=temperature,
-                    max_tokens=max_tokens,
-                ),
-                timeout=timeout,
-            )
-            reply = response.choices[0].message.content
-            if reply:
-                return reply.strip(), f"{provider['name']} ({provider['model']})"
-        except asyncio.TimeoutError:
-            logger.warning(f"{provider['name']} timeout (> {timeout}s), lanjut...")
-        except Exception as e:
-            logger.warning(f"{provider['name']} gagal: {e}")
-        return None
+        res = await self._try_openai(
+            "NVIDIA NIM", self.nvidia_client, config.NVIDIA_NIM_MODEL, messages, temperature, max_tokens, 15.0
+        )
+        if res:
+            return res
 
-    async def _call_llms(
-        self,
-        system_prompt: str,
-        history: list[dict],
-        user_message: str,
-        temperature: float,
-        max_tokens: int,
-    ) -> tuple[str, str]:
-        messages = [{"role": "system", "content": system_prompt}]
-        messages.extend(history)
-        messages.append({"role": "user", "content": user_message})
+        res = await self._try_openai(
+            "OpenRouter", self.openrouter_client, config.OPENROUTER_FALLBACK_MODEL, messages, temperature, max_tokens, 12.0
+        )
+        if res:
+            return res
 
-        # 1. Coba Groq -> NVIDIA NIM
-        for provider in self.primary_providers:
-            result = await self._try_openai_provider(provider, messages, temperature, max_tokens)
-            if result:
-                return result
-
-        # 2. Coba Gemini
-        if self.gemini_client:
-            try:
-                contents = []
-                for msg in history:
-                    role = "model" if msg["role"] == "assistant" else "user"
-                    contents.append(types.Content(role=role, parts=[types.Part.from_text(text=msg["content"])]))
-                contents.append(types.Content(role="user", parts=[types.Part.from_text(text=user_message)]))
-
-                response = await asyncio.wait_for(
-                    self.gemini_client.aio.models.generate_content(
-                        model=config.GEMINI_MODEL,
-                        contents=contents,
-                        config=types.GenerateContentConfig(
-                            system_instruction=system_prompt,
-                            temperature=temperature,
-                            max_output_tokens=max_tokens,
-                        ),
-                    ),
-                    timeout=10.0,
-                )
-                if response.text:
-                    return response.text.strip(), f"Gemini ({config.GEMINI_MODEL})"
-            except asyncio.TimeoutError:
-                logger.warning("Gemini timeout (> 10.0s), lanjut...")
-            except Exception as e:
-                logger.warning(f"Gemini gagal: {e}")
-
-        # 3. Coba OpenRouter
-        for provider in self.last_resort_providers:
-            result = await self._try_openai_provider(provider, messages, temperature, max_tokens)
-            if result:
-                return result
-
-        return "eh bentar ya, sinyal di sini lagi agak ngadat nih", "None (All Failed)"
+        return "", "None (All Failed)"
