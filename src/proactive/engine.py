@@ -10,7 +10,7 @@ from src.llm.router import LLMRouter
 from src.memory.database import MemoryDB
 from src.memory.rag import EpisodicRAG
 from src.proactive.humanizer import (
-    inject_typo_and_correction,
+    inject_smart_typo,
     is_closing_message,
     pick_reaction_emoji,
 )
@@ -121,7 +121,7 @@ class ProactiveEngine:
     async def send_human_bubbles(self, bot: Bot, chat_id: int, text: str, battery: int = 60):
         max_bubbles = 2 if battery < 40 else (4 if battery > 75 else 3)
         bubbles = split_into_bubbles(text, max_bubbles=max_bubbles)
-        bubbles = inject_typo_and_correction(bubbles, chance=0.12)
+        bubbles = inject_smart_typo(bubbles, chance=0.07)
 
         for i, bubble in enumerate(bubbles):
             await bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
@@ -323,3 +323,4 @@ class ProactiveEngine:
         self.pending_since = None
         self.last_user_message_id = None
         self.last_bot_reply_at = None
+
