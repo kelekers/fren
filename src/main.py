@@ -9,6 +9,7 @@ from src.bot.handlers import (
     start_command,
     memory_command,
     summary_command,
+    recall_command,
     handle_message,
     llm_router,
     memory_db,
@@ -25,7 +26,6 @@ WIB = timezone(timedelta(hours=7))
 
 async def post_init(application):
     scheduler = AsyncIOScheduler(timezone=WIB)
-    # Rangkum otomatis tiap hari pukul 23:55 WIB
     scheduler.add_job(
         run_daily_summary,
         trigger=CronTrigger(hour=23, minute=55, timezone=WIB),
@@ -46,6 +46,7 @@ def main():
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(CommandHandler("memory", memory_command))
     app.add_handler(CommandHandler("summary", summary_command))
+    app.add_handler(CommandHandler("recall", recall_command))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
 
     logger.info("Fren bot sedang berjalan...")

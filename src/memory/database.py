@@ -1,4 +1,5 @@
-﻿import sqlite3
+﻿import json
+import sqlite3
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
@@ -36,6 +37,13 @@ class MemoryDB:
                 CREATE TABLE IF NOT EXISTS daily_summaries (
                     date TEXT PRIMARY KEY,
                     summary TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS episodic_memories (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    text TEXT NOT NULL,
+                    embedding TEXT NOT NULL,
                     created_at TEXT NOT NULL
                 );
             """)
@@ -101,8 +109,32 @@ class MemoryDB:
             ).fetchall()
         return [{"date": r["date"], "summary": r["summary"]} for r in reversed(rows)]
 
-    def build_memory_context(self) -> str:
-        """Menyusun Core Memory dan Diary terakhir menjadi teks untuk System Prompt."""
+    def add_episodic_memory(self, text: str, embedding: list[float]):
+        now = datetime.now(WIB).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO episodic_memories (text, embedding, created_at) VALUES (?, ?, ?)",
+                (text, json.dumps(embedding), now),
+            )
+
+    def get_episodic_memories(self, skip_latest: int = 15) -> list[dict]:
+        """Ambil memori episodik lama (lewati yang terlalu baru agar tidak dobel dengan sliding window)."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, text, embedding, created_at FROM episodic_memories ORDER BY id DESC LIMIT -1 OFFSET ?",
+                (skip_latest,),
+            ).fetchall()
+        return [
+            {
+                "id": r["id"],
+                "text": r["text"],
+                "embedding": json.loads(r["embedding"]),
+                "created_at": r["created_at"][:10],
+            }
+            for r in rows
+        ]
+
+    def build_memory_context(self, retrieved_episodes: list[str] | None = None) -> str:
         parts = []
 
         core = self.get_core_memory()
@@ -114,5 +146,9 @@ class MemoryDB:
         if summaries:
             diary_str = "\n".join(f"- [{s['date']}] {s['summary']}" for s in summaries)
             parts.append(f"Catatan harian (diary) obrolan kalian beberapa hari terakhir:\n{diary_str}")
+
+        if retrieved_episodes:
+            ep_str = "\n".join(f"- {ep}" for ep in retrieved_episodes)
+            parts.append(f"Ingatan obrolan lama yang relevan dengan topik sekarang:\n{ep_str}")
 
         return "\n\n".join(parts)
