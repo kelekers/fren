@@ -2,6 +2,7 @@
 import hashlib
 import json
 import logging
+import random
 from pathlib import Path
 
 from src import config
@@ -32,7 +33,6 @@ class StyleRAG:
         current_hash = self._bank_hash(raw_bytes)
         bank_data = json.loads(raw_bytes.decode("utf-8-sig"))
 
-        # Cek cache embedding agar tidak perlu memanggil API ulang tiap restart
         if CACHE_PATH.exists():
             try:
                 cached = json.loads(CACHE_PATH.read_text(encoding="utf-8-sig"))
@@ -48,24 +48,27 @@ class StyleRAG:
             self._loaded = True
             return
 
-        # Batch embedding semua contoh dalam 1 request
-        texts = [item["user"] for item in bank_data]
+        # Batch embedding per 50 item agar aman jika style_bank.json sudah ratusan baris
+        embedded_items = []
+        batch_size = 50
         try:
-            res = await asyncio.wait_for(
-                self.rag.nvidia_client.embeddings.create(
-                    model=config.NVIDIA_EMBED_MODEL,
-                    input=texts,
-                    extra_body={"input_type": "passage", "truncate": "END"},
-                ),
-                timeout=20.0,
-            )
-            embedded_items = []
-            for item, emb in zip(bank_data, res.data):
-                embedded_items.append({
-                    "user": item["user"],
-                    "fren": item["fren"],
-                    "embedding": emb.embedding,
-                })
+            for i in range(0, len(bank_data), batch_size):
+                chunk = bank_data[i:i + batch_size]
+                texts = [item["user"] for item in chunk]
+                res = await asyncio.wait_for(
+                    self.rag.nvidia_client.embeddings.create(
+                        model=config.NVIDIA_EMBED_MODEL,
+                        input=texts,
+                        extra_body={"input_type": "passage", "truncate": "END"},
+                    ),
+                    timeout=25.0,
+                )
+                for item, emb in zip(chunk, res.data):
+                    embedded_items.append({
+                        "user": item["user"],
+                        "fren": item["fren"],
+                        "embedding": emb.embedding,
+                    })
 
             self.items = embedded_items
             CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -78,7 +81,7 @@ class StyleRAG:
         except Exception as e:
             logger.warning(f"Gagal membuat embedding Style-RAG: {e}")
 
-    async def retrieve_examples(self, user_text: str, top_k: int = 3) -> str:
+    async def retrieve_examples(self, user_text: str, top_k: int = 3, pool_size: int = 8) -> str:
         await self._ensure_loaded()
         if not self.items:
             return ""
@@ -87,16 +90,17 @@ class StyleRAG:
         if not query_vec:
             return ""
 
-        scored = []
-        for item in self.items:
-            score = cosine_similarity(query_vec, item["embedding"])
-            scored.append((score, item))
-
+        scored = [(cosine_similarity(query_vec, item["embedding"]), item) for item in self.items]
         scored.sort(key=lambda x: x[0], reverse=True)
-        top_items = [item for _, item in scored[:top_k]]
 
-        lines = ["Referensi Gaya Bicara (tiru nada & ritmenya saja, JANGAN salin topiknya):"]
-        for ex in top_items:
+        # Diverse sampling: ambil top-1 paling relevan + acak sisanya dari top pool_size
+        pool = [item for _, item in scored[:max(pool_size, top_k)]]
+        if len(pool) <= top_k:
+            selected = pool
+        else:
+            selected = [pool[0]] + random.sample(pool[1:], top_k - 1)
+
+        lines = ["Referensi Gaya Bicara (tiru nada, kosakata, & ritmenya saja, JANGAN salin topiknya):"]
+        for ex in selected:
             lines.append(f"User: {ex['user']}\nFren: {ex['fren']}")
         return "\n\n".join(lines)
-

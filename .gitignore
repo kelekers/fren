@@ -15,3 +15,5 @@ data/*
 .DS_Store
 .vscode/
 .idea/
+
+raw_chats/

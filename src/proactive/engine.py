@@ -11,6 +11,7 @@ from src.llm.style_rag import StyleRAG
 from src.memory.database import MemoryDB
 from src.memory.rag import EpisodicRAG
 from src.proactive.humanizer import (
+    inject_smart_typo,
     is_closing_message,
     pick_reaction_emoji,
 )
@@ -18,6 +19,12 @@ from src.proactive.state import get_or_create_daily_state, extract_future_trigge
 
 logger = logging.getLogger(__name__)
 WIB = timezone(timedelta(hours=7))
+
+HARI_ID = ["Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu", "Minggu"]
+BULAN_ID = [
+    "", "Januari", "Februari", "Maret", "April", "Mei", "Juni",
+    "Juli", "Agustus", "September", "Oktober", "November", "Desember",
+]
 
 ACTIVITIES = [
     "lagi santai rebahan sambil scroll HP",
@@ -38,18 +45,38 @@ TOPIC_SEEDS = [
 ]
 
 
-def split_into_bubbles(text: str, max_bubbles: int = 3) -> list[str]:
-    lines = [line.strip() for line in text.split("\n") if line.strip()]
-    if len(lines) >= 2:
-        return lines[:max_bubbles]
+def format_waktu_id(dt: datetime) -> str:
+    hari = HARI_ID[dt.weekday()]
+    bulan = BULAN_ID[dt.month]
+    jenis_hari = "akhir pekan/weekend" if dt.weekday() >= 5 else "hari kerja/kuliah"
+    return f"{hari}, {dt.day} {bulan} {dt.year} pukul {dt.strftime('%H:%M')} WIB ({jenis_hari})"
 
-    if len(text) > 90:
-        sentences = re.split(r"(?<=[.!?])\s+", text.strip())
+
+def split_into_bubbles(text: str, battery: int = 60) -> list[str]:
+    """Pecah balasan secara natural (1-4 bubble tergantung isi & social battery)."""
+    lines = [line.strip() for line in text.split("\n") if line.strip()]
+
+    # Tentukan batas bubble dinamis
+    if battery < 40:
+        max_b = random.choice([1, 2])
+    elif battery > 75:
+        max_b = random.choice([2, 3, 4])
+    else:
+        max_b = random.choice([1, 2, 3])
+
+    if len(lines) >= 2:
+        if max_b == 1 and len(" ".join(lines)) < 85:
+            return [" ".join(lines)]
+        return lines[:max_b]
+
+    single = text.strip()
+    if max_b >= 2 and len(single) > 95:
+        sentences = re.split(r"(?<=[.!?])\s+", single)
         if len(sentences) >= 2:
             mid = len(sentences) // 2
-            return [" ".join(sentences[:mid]), " ".join(sentences[mid:])][:max_bubbles]
+            return [" ".join(sentences[:mid]), " ".join(sentences[mid:])][:max_b]
 
-    return [text.strip()]
+    return [single]
 
 
 class ProactiveEngine:
@@ -70,11 +97,11 @@ class ProactiveEngine:
         state = get_or_create_daily_state(self.db)
         battery = state["social_battery"]
         if battery < 40:
-            energy_hint = "Social battery kamu lagi rendah, jadi balas lebih singkat, agak mager, tidak usah terlalu banyak basa-basi."
+            energy_hint = "Social battery kamu lagi rendah, balas singkat saja (1-2 baris pendek)."
         elif battery > 75:
-            energy_hint = "Social battery kamu lagi tinggi, kamu lagi lumayan semangat dan ekspresif."
+            energy_hint = "Social battery kamu lagi tinggi, kamu lagi semangat dan ekspresif."
         else:
-            energy_hint = "Social battery kamu normal, santai aja."
+            energy_hint = "Social battery kamu normal, santai aja (1-2 baris pendek sudah cukup kalau topiknya ringan)."
 
         note = (
             f"Kondisi internal kamu hari ini:\n"
@@ -120,8 +147,8 @@ class ProactiveEngine:
             logger.warning(f"Gagal mengirim reaksi emoji: {e}")
 
     async def send_human_bubbles(self, bot: Bot, chat_id: int, text: str, battery: int = 60):
-        max_bubbles = 2 if battery < 40 else (4 if battery > 75 else 3)
-        bubbles = split_into_bubbles(text, max_bubbles=max_bubbles)
+        bubbles = split_into_bubbles(text, battery=battery)
+        bubbles = inject_smart_typo(bubbles, chance=0.07)
 
         for i, bubble in enumerate(bubbles):
             await bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
@@ -189,14 +216,13 @@ class ProactiveEngine:
 
             recent_history = self.db.get_recent_messages(limit=30)
 
-            # Jalankan Episodic RAG & Style-RAG secara paralel
             retrieved_episodes, style_block = await asyncio.gather(
                 self.rag.retrieve_relevant(combined_user_text, top_k=3),
-                self.style_rag.retrieve_examples(combined_user_text, top_k=3),
+                self.style_rag.retrieve_examples(combined_user_text, top_k=3, pool_size=8),
             )
 
             memory_context = self.db.build_memory_context(retrieved_episodes=retrieved_episodes)
-            now_str = datetime.now(WIB).strftime("%A, %H:%M WIB")
+            now_str = format_waktu_id(datetime.now(WIB))
             state_note, battery = self._build_state_note()
             time_note = f"Waktu sekarang: {now_str}. Aktivitas barusan: {activity_reason}."
             if waited_minutes >= 5:
@@ -299,7 +325,7 @@ class ProactiveEngine:
         recent_history = self.db.get_recent_messages(limit=15)
         state_note, battery = self._build_state_note()
         memory_context = f"{self.db.build_memory_context()}\n\n{state_note}".strip()
-        now_str = now.strftime("%A, %H:%M WIB")
+        now_str = format_waktu_id(now)
         activity = random.choice(ACTIVITIES)
         topic = random.choice(TOPIC_SEEDS)
 

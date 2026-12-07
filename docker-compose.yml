@@ -7,3 +7,6 @@
       - .env
     volumes:
       - ./data:/app/data
+      - ./tools:/app/tools
+      - ./raw_chats:/app/raw_chats
+      - ./src/llm/style_bank.json:/app/src/llm/style_bank.json
