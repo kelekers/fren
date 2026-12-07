@@ -2,6 +2,7 @@
 from datetime import timezone, timedelta
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
+from apscheduler.triggers.interval import IntervalTrigger
 from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, filters
 
 from src import config
@@ -10,9 +11,12 @@ from src.bot.handlers import (
     memory_command,
     summary_command,
     recall_command,
+    mode_command,
+    test_proactive_command,
     handle_message,
     llm_router,
     memory_db,
+    proactive_engine,
 )
 from src.memory.summarizer import run_daily_summary
 
@@ -26,6 +30,8 @@ WIB = timezone(timedelta(hours=7))
 
 async def post_init(application):
     scheduler = AsyncIOScheduler(timezone=WIB)
+
+    # 1. Rangkum diary otomatis tiap pukul 23:55 WIB
     scheduler.add_job(
         run_daily_summary,
         trigger=CronTrigger(hour=23, minute=55, timezone=WIB),
@@ -33,8 +39,18 @@ async def post_init(application):
         id="daily_summary_job",
         replace_existing=True,
     )
+
+    # 2. Heartbeat proaktif tiap 30 menit
+    scheduler.add_job(
+        proactive_engine.trigger_proactive,
+        trigger=IntervalTrigger(minutes=30),
+        args=[application.bot, config.ALLOWED_CHAT_ID, False],
+        id="proactive_heartbeat_job",
+        replace_existing=True,
+    )
+
     scheduler.start()
-    logger.info("Scheduler daily summary aktif (23:55 WIB).")
+    logger.info("Scheduler aktif: daily summary (23:55 WIB) & proactive heartbeat (tiap 30 menit).")
 
 
 def main():
@@ -47,6 +63,8 @@ def main():
     app.add_handler(CommandHandler("memory", memory_command))
     app.add_handler(CommandHandler("summary", summary_command))
     app.add_handler(CommandHandler("recall", recall_command))
+    app.add_handler(CommandHandler("mode", mode_command))
+    app.add_handler(CommandHandler("test_proactive", test_proactive_command))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
 
     logger.info("Fren bot sedang berjalan...")

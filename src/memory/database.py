@@ -152,3 +152,12 @@ class MemoryDB:
             parts.append(f"Ingatan obrolan lama yang relevan dengan topik sekarang:\n{ep_str}")
 
         return "\n\n".join(parts)
+
+    def get_last_message_info(self) -> dict | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT role, content, created_at FROM messages ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+        if not row:
+            return None
+        return {"role": row["role"], "content": row["content"], "created_at": row["created_at"]}
